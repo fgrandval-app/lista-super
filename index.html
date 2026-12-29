@@ -138,6 +138,21 @@
   .btn-next:hover { background: #235c42; }
   .btn-close { padding: 12px 20px; background: none; color: var(--muted); border: 1.5px solid var(--border); border-radius: 10px; font-family: 'DM Sans', sans-serif; font-size: 0.95rem; cursor: pointer; }
   .btn-close:hover { border-color: #ccc; color: var(--text); }
+
+  .voice-bar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 250;
+    display: flex; align-items: center; gap: 14px;
+    padding: 12px 20px calc(12px + env(safe-area-inset-bottom, 0px));
+    background: var(--surface); border-top: 1.5px solid var(--border);
+  }
+  .btn-mic {
+    width: 56px; height: 56px; border-radius: 50%; border: none;
+    background: var(--accent); color: #fff; font-size: 1.5rem; cursor: pointer; flex-shrink: 0;
+  }
+  .btn-mic.on { background: #c0392b; box-shadow: 0 0 0 6px rgba(192,57,43,0.18); }
+  .voice-status { font-size: 0.9rem; line-height: 1.4; }
+  .voice-help { color: var(--muted); font-size: 0.8rem; display: block; }
+  main { padding-bottom: 130px; }
 </style>
 </head>
 <body>
@@ -170,6 +185,14 @@
     <button class="btn-super" onclick="startSuper()">🛒 &nbsp;¡Súper!</button>
   </div>
 </main>
+
+<div class="voice-bar">
+  <button class="btn-mic" id="btn-mic" onclick="toggleVoice()" aria-label="Activar control por voz" aria-pressed="false">🎤</button>
+  <div class="voice-status" aria-live="polite">
+    <span id="voice-msg">Pulsa el micrófono y habla</span>
+    <span class="voice-help" id="voice-help"></span>
+  </div>
+</div>
 
 <!-- MODAL -->
 <div class="modal-overlay" id="modal-overlay">
@@ -210,6 +233,7 @@
     document.getElementById('panel-' + name).classList.add('active');
     if (name === 'nuevo') document.getElementById('btn-nav1').classList.add('active');
     else { document.getElementById('btn-nav2').classList.add('active'); renderList(); }
+    showHelp();
   }
 
   // ── Añadir / Eliminar ─────────────────────────────────────────
@@ -217,7 +241,7 @@
     const input = document.getElementById('producto-input');
     const val = input.value.trim();
     if (!val) return;
-    products.push({ name: val, imgDataUrl: null });
+    products.push({ name: val, imgDataUrl: null, checked: false });
     input.value = ''; input.focus();
     saveProducts(); renderAddedList();
   }
@@ -332,7 +356,7 @@
     const sorted = products.map((p,i) => ({...p, originalIdx:i}))
       .sort((a,b) => a.name.localeCompare(b.name, 'es', {sensitivity:'base'}));
     el.innerHTML = sorted.map(p => `
-      <div class="list-item" id="item-${p.originalIdx}" onclick="toggleItem(${p.originalIdx})">
+      <div class="list-item ${p.checked ? 'checked' : ''}" id="item-${p.originalIdx}" onclick="toggleItem(${p.originalIdx})">
         <div class="custom-cb"><svg width="13" height="10" viewBox="0 0 13 10" fill="none"><path d="M1.5 5L5 8.5L11.5 1.5" stroke="white" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
         ${p.imgDataUrl ? `<img class="list-thumb" src="${p.imgDataUrl}" alt="${p.name}" />` : ''}
         <span class="item-name">${p.name}</span>
@@ -340,7 +364,7 @@
     `).join('');
   }
 
-  function toggleItem(idx) { document.getElementById('item-'+idx).classList.toggle('checked'); }
+  function toggleItem(idx) { products[idx].checked = !products[idx].checked; saveProducts(); document.getElementById('item-'+idx).classList.toggle('checked', products[idx].checked); }
 
   // ── Modal ─────────────────────────────────────────────────────
   function startSuper() {
@@ -348,7 +372,7 @@
     document.querySelectorAll('.list-item.checked').forEach(el => {
       checked.push(products[parseInt(el.id.replace('item-',''))]);
     });
-    if (!checked.length) { alert('Marca al menos un producto para ir al súper 😊'); return; }
+    if (!checked.length) { say('Marca al menos un producto para ir al súper 😊'); return; }
     modalQueue = checked; modalIdx = 0;
     showModalProduct();
     document.getElementById('modal-overlay').classList.add('visible');
@@ -378,6 +402,157 @@
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(()=>{}); });
   }
+
+  // ── CONTROL POR VOZ ──
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let recognition = null;
+  let listening = false;
+
+  function say(text) { document.getElementById('voice-msg').textContent = text; }
+
+  function showHelp() {
+    const nuevo = document.getElementById('panel-nuevo').classList.contains('active');
+    document.getElementById('voice-help').textContent = nuevo
+      ? 'Di: «leche», «añadir pan y huevos», «borrar pan», «lista»'
+      : 'Di: «leche», «quitar leche», «marcar todo», «súper», «nuevo producto»';
+  }
+
+  const norm = t => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[.,;:!?¡¿]+$/g, '').replace(/^[¡¿]+/, '').trim();
+  const bare = t => norm(t).replace(/^(el|la|los|las|un|una|unos|unas) /, '');
+  const singular = t => bare(t).split(' ').map(w => w.replace(/(?<=[^aeiou])es$|s$/, '')).join(' ');
+
+  // Devuelve los índices de los productos que coinciden con lo dicho
+  function find(text) {
+    const tests = [
+      p => bare(p.name) === bare(text),
+      p => singular(p.name) === singular(text),
+      p => (' ' + singular(p.name) + ' ').includes(' ' + singular(text) + ' ')
+    ];
+    for (const test of tests) {
+      const hits = products.map((p, i) => test(p) ? i : -1).filter(i => i >= 0);
+      if (hits.length) return hits;
+    }
+    return [];
+  }
+
+  // Primero busca la frase entera («sal y pimienta»); si no, la separa
+  const split = t => t.split(/\s*,\s*|\s+(?:y|e)\s+/i).map(x => x.trim()).filter(Boolean);
+  const parts = t => find(t).length ? [t] : split(t);
+
+  function refresh() {
+    closePicker(); saveProducts(); renderAddedList();
+    if (document.getElementById('panel-lista').classList.contains('active')) renderList();
+  }
+
+  function addByVoice(text) {
+    const added = [], repeated = [];
+    split(text).forEach(raw => {
+      const name = raw.replace(/^(el|la|los|las|un|una|unos|unas) /i, '');
+      if (products.some(p => singular(p.name) === singular(name))) return repeated.push(name);
+      products.push({ name: name.charAt(0).toUpperCase() + name.slice(1), imgDataUrl: null, checked: false });
+      added.push(name);
+    });
+    refresh();
+    say([added.length ? 'Añadido: ' + added.join(', ') : '',
+         repeated.length ? 'Ya estaba: ' + repeated.join(', ') : ''].filter(Boolean).join('. '));
+  }
+
+  function actOn(text, action) {
+    const done = [], missing = [], hits = new Set();
+    parts(text).forEach(t => {
+      const found = find(t);
+      if (!found.length) return missing.push(t);
+      // si hay varios parecidos al borrar, no adivinar
+      if (action === 'delete' && found.length > 1) return missing.push(t + ' (hay varios, di el nombre completo)');
+      found.forEach(i => hits.add(i));
+    });
+    hits.forEach(i => done.push(products[i].name));
+    if (action === 'delete') products = products.filter((p, i) => !hits.has(i));
+    else hits.forEach(i => products[i].checked = action === 'check');
+    refresh();
+    const verb = { check: 'Marcado', uncheck: 'Desmarcado', delete: 'Borrado' }[action];
+    say([done.length ? verb + ': ' + done.join(', ') : '',
+         missing.length ? 'No encuentro: ' + missing.join(', ') : ''].filter(Boolean).join('. '));
+  }
+
+  function handleCommand(heard) {
+    const original = heard.trim().replace(/^[¡¿]+|[.!?]+$/g, '');
+    const cmd = norm(original);
+    const modalOpen = document.getElementById('modal-overlay').classList.contains('visible');
+
+    if (/^(parar|para|deja|dejar)( de escuchar)?$/.test(cmd)) { stopVoice(); return; }
+    if (modalOpen) {
+      if (/^(siguiente|vale|ok|hecho)$/.test(cmd)) document.getElementById('btn-modal-action').click();
+      else if (/^(cerrar|salir|listo|terminar)$/.test(cmd)) closeModal();
+      else { say('Di «siguiente» o «cerrar»'); return; }
+      say('Oído: ' + original);
+      return;
+    }
+    if (/^(nuevo producto|nuevos productos|productos|dar de alta)$/.test(cmd)) { showPanel('nuevo'); say('Nuevo producto'); return; }
+    if (/^((ver |ir a )?(la )?lista( super)?)$/.test(cmd)) { showPanel('lista'); say('Lista'); return; }
+    if (/^((ir al |al )?super|ir de compras|empezar( la)? compra)$/.test(cmd)) {
+      showPanel('lista'); say('Vamos al súper'); startSuper(); return;
+    }
+    const all = cmd.match(/^(marcar|marca|elegir|elige|seleccionar|selecciona|desmarcar|desmarca|quitar|quita) tod[oa]s?$/);
+    if (all) {
+      const value = !/^(des|quit)/.test(all[1]);
+      products.forEach(p => p.checked = value);
+      showPanel('lista'); say(value ? 'Todo marcado' : 'Todo desmarcado'); return;
+    }
+
+    const m = original.match(/^(\S+)\s+(.+)$/);
+    const verb = m ? norm(m[1]) : '';
+    const rest = m ? m[2] : '';
+    if (/^(anadir|anade|agregar|agrega|apuntar|apunta|alta)$/.test(verb)) return addByVoice(rest);
+    if (/^(marcar|marca|elegir|elige|seleccionar|selecciona|comprar|compra)$/.test(verb)) { showPanel('lista'); return actOn(rest, 'check'); }
+    if (/^(desmarcar|desmarca|quitar|quita)$/.test(verb)) { showPanel('lista'); return actOn(rest, 'uncheck'); }
+    if (/^(borrar|borra|eliminar|elimina)$/.test(verb)) return actOn(rest, 'delete');
+
+    // Sin verbo: en «Nuevo» da de alta; en «Lista» marca
+    if (document.getElementById('panel-nuevo').classList.contains('active')) addByVoice(original);
+    else actOn(original, 'check');
+  }
+
+  function setMic(on) {
+    listening = on;
+    const btn = document.getElementById('btn-mic');
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on);
+    btn.setAttribute('aria-label', on ? 'Parar control por voz' : 'Activar control por voz');
+  }
+
+  function stopVoice(message) {
+    setMic(false);
+    if (recognition) recognition.stop();
+    say(message || 'Micrófono apagado');
+  }
+
+  function toggleVoice() {
+    if (listening) return stopVoice();
+    if (!Recognition) { say('Este navegador no reconoce voz. Prueba con Chrome, Edge o Safari.'); return; }
+    if (!recognition) {
+      recognition = new Recognition();
+      recognition.lang = 'es-ES';
+      recognition.continuous = true;
+      recognition.onresult = e => {
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          if (listening && e.results[i].isFinal) handleCommand(e.results[i][0].transcript);
+        }
+      };
+      recognition.onerror = e => {
+        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') stopVoice('Permite el micrófono en el navegador');
+        else if (e.error === 'audio-capture') stopVoice('No detecto ningún micrófono');
+        else if (e.error === 'network') stopVoice('El reconocimiento de voz necesita conexión');
+      };
+      // el navegador corta tras un silencio: se reinicia solo
+      recognition.onend = () => { if (listening) { try { recognition.start(); } catch (err) { stopVoice(); } } };
+    }
+    try { recognition.start(); setMic(true); say('Escuchando…'); }
+    catch (err) { say('Espera un momento y vuelve a pulsar'); }
+  }
+
+  showHelp();
 </script>
 </body>
 </html>

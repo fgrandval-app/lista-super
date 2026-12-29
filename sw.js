@@ -1,4 +1,4 @@
-const CACHE = 'listasuper-v12';
+const CACHE = 'listasuper-v13';
 const ASSETS = [
   './index.html',
   './manifest.json',
